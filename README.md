@@ -10,9 +10,21 @@ The backend for LawMarketing.ai, an app I built in 2021. A law firm fills in a s
 - `routes/stripe.js`: checkout, the customer portal and the Stripe webhook.
 - `routes/database.js` and `models/`: MongoDB with Mongoose (users and saved ads).
 - `routes/functions/verifyToken.js`: checks the Firebase login on each request.
-- `prebuild.js`: my fix for the Google key (below).
+- `prebuild.js`: sets up the Google login key before the server starts (see the last section).
 
-## The Google key problem
+## Run it
+
+```sh
+npm install
+cp .env.example .env    # fill in your own keys
+npm start               # runs prebuild.js first, then the server
+```
+
+The Google login key goes in as one base64 setting. See the last section.
+
+This is the 2021 code as I built it. It uses the GPT-3 era OpenAI API and older package versions.
+
+## One detail: the Google key
 
 Firebase needs a Google service account key. That's a JSON file with a private key inside. When I pasted it into Heroku's settings, the line breaks and quotes in it broke the value.
 
@@ -24,16 +36,6 @@ To make the setting from your key file:
 base64 -w0 google-credentials.json        # Linux
 base64 -i google-credentials.json          # Mac
 ```
-
-## Run it
-
-```sh
-npm install
-cp .env.example .env    # fill in your own keys
-npm start               # runs prebuild.js first, then the server
-```
-
-This is the 2021 code as I built it. It uses the GPT-3 era OpenAI API and older package versions.
 
 ## License
 
