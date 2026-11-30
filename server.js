@@ -24,7 +24,17 @@ const database = require("./routes/database.js");
 
 const app = express();
 
-app.use(express.json());
+// Parse JSON, but keep the exact raw bytes for the Stripe webhook.
+// Stripe signs the raw body, so the signature check needs it unchanged.
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      if (req.originalUrl.startsWith("/webhook")) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 
 /*
 app.use(

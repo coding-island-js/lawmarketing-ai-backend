@@ -2,22 +2,9 @@ require("dotenv").config();
 const express = require("express");
 const app = express();
 const User = require("../models/User");
+const ProcessedStripeEvent = require("../models/ProcessedStripeEvent");
 //const path = require("path");
 const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
-
-/*
-app.use(
-  express.json({
-    // We need the raw body to verify webhook signatures.
-    // Let's compute it only when hitting the Stripe webhook endpoint.
-    verify: function (req, res, buf) {
-      if (req.originalUrl.startsWith("/webhook")) {
-        req.rawBody = buf.toString();
-      }
-    },
-  })
-);
-*/
 
 app.use(express.json());
 
@@ -96,121 +83,100 @@ app.post("/customer-portal/", async (req, res) => {
 });
 
 // * Webhook handler for asynchronous events.
+// Every event must carry a valid Stripe signature, and each event is handled only once.
 app.post("/webhook", async (req, res) => {
-  let data;
-  let eventType;
+  if (!process.env.STRIPE_WEBHOOK_SECRET) {
+    console.log("STRIPE_WEBHOOK_SECRET is not set. Refusing webhook.");
+    return res.sendStatus(500);
+  }
 
-  data = req.body.data;
-  eventType = req.body.type;
-  console.log("event type: " + eventType);
-  // Check if webhook signing is configured.
-  /*
-  if (process.env.STRIPE_WEBHOOK_SECRET) {
-    // Retrieve the event by verifying the signature using the raw body and secret.
-    let event;
-    let signature = req.headers["stripe-signature"];
-    try {
-      event = stripe.webhooks.constructEvent(
-        req.rawBody,
-        signature,
-        process.env.STRIPE_WEBHOOK_SECRET
+  // Verify the signature against the raw body (kept in server.js).
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.rawBody,
+      req.headers["stripe-signature"],
+      process.env.STRIPE_WEBHOOK_SECRET
+    );
+  } catch (err) {
+    console.log(`Webhook signature verification failed: ${err.message}`);
+    return res.sendStatus(400);
+  }
+
+  const eventType = event.type;
+  const obj = event.data.object;
+  console.log("event type: " + eventType + ", id: " + event.id);
+
+  // Claim the event. If it is already in the table, we handled it before: skip it.
+  try {
+    await ProcessedStripeEvent.create({ eventId: event.id, type: eventType });
+  } catch (err) {
+    if (err.code === 11000) {
+      console.log("Already processed " + event.id + ", skipping.");
+      return res.sendStatus(200);
+    }
+    console.log(err);
+    return res.sendStatus(500);
+  }
+
+  try {
+    if (eventType === "customer.subscription.deleted") {
+      // find user by stripe customer ID; update status to canceled
+      await User.findOneAndUpdate(
+        { stripeCustomerId: obj.customer },
+        {
+          stripePaymentStatus: obj.status,
+          tokenCredits: 0,
+          tokenMaxCredits: 0,
+        }
       );
-    } catch (err) {
-      console.log(`⚠️  Webhook signature verification failed.`);
-      return res.sendStatus(400);
     }
-    // Extract the object from the event.
-    data = event.data;
-    eventType = event.type;
-  } else {
-    // Webhook signing is recommended, but if the secret is not configured in `config.js`,
-    // retrieve the event data directly from the request body.
-    data = req.body.data;
-    eventType = req.body.type;
-  }
-  */
 
-  if (eventType === "customer.subscription.deleted") {
-    console.log("customer subscription updated!!!");
-    console.log("customer id: " + req.body.data.object.customer);
-    console.log("status: " + req.body.data.object.status);
+    if (eventType === "invoice.finalized") {
+      const subscription = await stripe.subscriptions.retrieve(obj.subscription);
+      await User.findOneAndUpdate(
+        { email: obj.customer_email },
+        {
+          stripeCustomerId: obj.customer,
+          stripeSubscriptionId: obj.subscription,
+          stripeCurrentSubscriptionStart: new Date(subscription.current_period_start * 1000),
+          stripeCurrentSubscriptionEnd: new Date(subscription.current_period_end * 1000),
+        }
+      );
+    }
 
-    //find user by stripe customer ID; update status to canceled
-    const updateUser = await User.findOneAndUpdate(
-      { stripeCustomerId: req.body.data.object.customer },
-      {
-        stripePaymentStatus: req.body.data.object.status,
-        tokenCredits: 0,
-        tokenMaxCredits: 0,
+    if (eventType === "checkout.session.completed") {
+      console.log("Payment received: " + obj.id + ", amount " + obj.amount_subtotal);
+
+      let tokenCredits;
+      let tokenMaxCredits;
+      let productID;
+
+      if (obj.amount_subtotal === 5000) {
+        tokenCredits = 500;
+        tokenMaxCredits = 500;
+        productID = process.env.PRODUCT_ID;
       }
-    );
-    if (updateUser != null) {
-      await updateUser.save();
+
+      await User.findOneAndUpdate(
+        { email: obj.customer_details.email },
+        {
+          stripeSessionId: obj.id,
+          stripePaymentStatus: obj.payment_status,
+          customerLevel: "early user",
+          tokenCredits: tokenCredits,
+          tokenMaxCredits: tokenMaxCredits,
+          stripeProduct: productID,
+        }
+      );
     }
+  } catch (err) {
+    // Handling failed: release the claim so Stripe's retry can process it.
+    console.log(err);
+    await ProcessedStripeEvent.deleteOne({ eventId: event.id });
+    return res.sendStatus(500);
   }
 
-  if (eventType === "invoice.finalized") {
-    console.log("invoice finalized!!!!");
-    console.log("customer email: " + req.body.data.object.customer_email);
-    console.log("customer id: " + req.body.data.object.customer);
-    console.log("subscription id: " + req.body.data.object.subscription);
-
-    const subscription = await stripe.subscriptions.retrieve(
-      req.body.data.object.subscription
-    );
-
-    let newStartDate = new Date(subscription.current_period_start * 1000);
-    let newEndDate = new Date(subscription.current_period_end * 1000);
-    console.log("subscription start: " + newStartDate);
-    console.log("subscription end: " + newEndDate);
-
-    const updateUser = await User.findOneAndUpdate(
-      { email: req.body.data.object.customer_email },
-      {
-        stripeCustomerId: req.body.data.object.customer,
-        stripeSubscriptionId: req.body.data.object.subscription,
-        stripeCurrentSubscriptionStart: newStartDate,
-        stripeCurrentSubscriptionEnd: newEndDate,
-      }
-    );
-    if (updateUser != null) {
-      await updateUser.save();
-    }
-  }
-
-  if (eventType === "checkout.session.completed") {
-    console.log("🔔  Payment received!");
-    console.log("event: " + req.body.type);
-    console.log("email: " + req.body.data.object.customer_details.email);
-    console.log("id: " + req.body.data.object.id);
-    console.log("payment status: " + req.body.data.object.payment_status);
-    console.log("amount: " + req.body.data.object.amount_subtotal);
-
-    let tokenCredits;
-    let tokenMaxCredits;
-    let productID;
-
-    if (req.body.data.object.amount_subtotal === 5000) {
-      tokenCredits = 500;
-      tokenMaxCredits = 500;
-      productID = process.env.PRODUCT_ID;
-    }
-
-    const updateUser = await User.findOneAndUpdate(
-      { email: req.body.data.object.customer_details.email },
-      {
-        stripeSessionId: req.body.data.object.id,
-        stripePaymentStatus: req.body.data.object.payment_status,
-        customerLevel: "early user",
-        tokenCredits: tokenCredits,
-        tokenMaxCredits: tokenMaxCredits,
-        stripeProduct: productID,
-      }
-    );
-    if (updateUser != null) {
-      await updateUser.save();
-    }
-  }
   res.sendStatus(200);
 });
 
